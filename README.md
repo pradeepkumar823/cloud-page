@@ -11,13 +11,14 @@ Cloud Page is the backend service for file and folder management in the Vault We
 ## Features
 
 - File and folder management
+- Bulk file and folder operations (delete & move)
 - Search with metadata filters
 - Inline file viewing
 - Folder archive downloads
 - Secure Send links
 - User to user sharing
 
-For detailed feature documentation, see [`backend/README.md`](backend/README.md).
+For detailed feature documentation, see [`backend/README.md`](backend/README.md) and [`BULK_OPERATIONS.md`](BULK_OPERATIONS.md).
 
 ---
 

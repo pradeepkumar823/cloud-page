@@ -34,8 +34,8 @@ public class FileController {
 
   private final FileService fileService;
   private final UserService userService;
-  private final FolderService folderService;
   private final TrashService trashService;
+  private final FolderService folderService;
 
   @PostMapping("/upload")
   public UploadResultDto uploadFile(
