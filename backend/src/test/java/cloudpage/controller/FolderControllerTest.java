@@ -9,7 +9,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import cloudpage.dto.FolderContentItemDto;
 import cloudpage.dto.FolderDto;
 import cloudpage.dto.PageResponseDto;
+import cloudpage.dto.SearchFilter;
+import cloudpage.dto.SearchResult;
 import cloudpage.exceptions.InvalidPathException;
+import cloudpage.model.TagMatchMode;
 import cloudpage.model.User;
 import cloudpage.ratelimit.RateLimitFilter;
 import cloudpage.security.JwtAuthFilter;
@@ -476,5 +479,72 @@ class FolderControllerTest {
         .andExpect(jsonPath("$.totalElements").value(3))
         .andExpect(jsonPath("$.totalPages").value(2))
         .andExpect(jsonPath("$.pageNumber").value(1));
+  }
+
+  @Test
+  void getFolderContent_withTagFilter_passesTagsToService() throws Exception {
+    FolderContentItemDto tagged =
+        new FolderContentItemDto(
+            "thesis.pdf",
+            "thesis.pdf",
+            false,
+            100L,
+            "application/pdf",
+            FIXED_TIME,
+            false,
+            null,
+            false,
+            List.of("university", "security"));
+    when(folderService.getFolderContentPage(
+            eq("user-1"),
+            eq(tempDir.toString()),
+            eq(""),
+            eq(0),
+            eq(10),
+            eq(null),
+            eq(true),
+            eq(false),
+            eq(List.of("university", "security")),
+            eq(TagMatchMode.ALL)))
+        .thenReturn(new PageResponseDto<>(List.of(tagged), 1L, 1, 0));
+
+    mockMvc
+        .perform(
+            get("/api/folders/content")
+                .param("page", "0")
+                .param("size", "10")
+                .param("tags", "university", "security"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.content[0].name").value("thesis.pdf"))
+        .andExpect(jsonPath("$.content[0].tags[0]").value("university"));
+  }
+
+  @Test
+  void searchInFolder_tagOnlyWithoutQuery_returnsMatchingItems() throws Exception {
+    when(folderService.searchInFolder(
+            eq("user-1"),
+            eq(tempDir.toString()),
+            eq(""),
+            eq(""),
+            eq(20),
+            eq(60),
+            any(SearchFilter.class)))
+        .thenReturn(
+            List.of(
+                new SearchResult(
+                    "thesis.pdf",
+                    "uni/thesis.pdf",
+                    "file",
+                    100L,
+                    "application/pdf",
+                    FIXED_TIME,
+                    100,
+                    List.of("university"))));
+
+    mockMvc
+        .perform(get("/api/folders/search").param("tags", "university"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$[0].path").value("uni/thesis.pdf"))
+        .andExpect(jsonPath("$[0].tags[0]").value("university"));
   }
 }

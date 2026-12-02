@@ -5,6 +5,9 @@ import cloudpage.exceptions.FileAccessException;
 import cloudpage.exceptions.FileDeletionException;
 import cloudpage.exceptions.FileNotFoundException;
 import cloudpage.exceptions.InvalidPathException;
+import cloudpage.model.ResourceShare;
+import cloudpage.model.TagMatchMode;
+import cloudpage.repository.ResourceShareRepository;
 import cloudpage.util.FileUtils;
 import java.io.IOException;
 import java.io.InputStream;
@@ -17,17 +20,23 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.text.similarity.JaroWinklerSimilarity;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -36,13 +45,33 @@ public class FolderService {
 
   private static final long DEFERRED_SIZE = -1L;
   private final DuplicateDetector duplicateDetector;
+  private final TagService tagService;
+  private final ResourceShareRepository resourceShareRepository;
+  private final Clock clock;
 
   public FolderService() {
-    this(new DuplicateDetector());
+    this(new DuplicateDetector(), null, null, Clock.systemUTC());
   }
 
   FolderService(DuplicateDetector duplicateDetector) {
+    this(duplicateDetector, null, null, Clock.systemUTC());
+  }
+
+  @Autowired
+  public FolderService(
+      TagService tagService, ResourceShareRepository resourceShareRepository) {
+    this(new DuplicateDetector(), tagService, resourceShareRepository, Clock.systemUTC());
+  }
+
+  FolderService(
+      DuplicateDetector duplicateDetector,
+      TagService tagService,
+      ResourceShareRepository resourceShareRepository,
+      Clock clock) {
     this.duplicateDetector = duplicateDetector;
+    this.tagService = tagService;
+    this.resourceShareRepository = resourceShareRepository;
+    this.clock = clock;
   }
 
   private void markDuplicatesForPage(Path rootReal, Path folder, List<FolderContentItemDto> items) {
@@ -108,7 +137,7 @@ public class FolderService {
   public List<SearchResult> searchInFolder(
       String rootPath, String folderPath, String query, int maxResults, int minScore)
       throws IOException {
-    return searchInFolder(rootPath, folderPath, query, maxResults, minScore, null);
+    return searchInFolder(null, rootPath, folderPath, query, maxResults, minScore, null);
   }
 
   public List<SearchResult> searchInFolder(
@@ -119,9 +148,22 @@ public class FolderService {
       int minScore,
       SearchFilter filter)
       throws IOException {
+    return searchInFolder(null, rootPath, folderPath, query, maxResults, minScore, filter);
+  }
 
+  public List<SearchResult> searchInFolder(
+      String ownerId,
+      String rootPath,
+      String folderPath,
+      String query,
+      int maxResults,
+      int minScore,
+      SearchFilter filter)
+      throws IOException {
+
+    String effectiveFolderPath = folderPath == null ? "" : folderPath;
     Path rootAbsolute = Paths.get(rootPath).toAbsolutePath().normalize();
-    Path folder = Paths.get(rootPath, folderPath).normalize();
+    Path folder = Paths.get(rootPath, effectiveFolderPath).normalize();
     FileUtils.validatePath(rootPath, folder);
 
     if (!Files.exists(folder) || !Files.isDirectory(folder)) {
@@ -129,25 +171,97 @@ public class FolderService {
     }
 
     // Locale.ROOT prevents using the system's local language for case conversion
-    String lowerQuery = query.toLowerCase(Locale.ROOT);
+    String lowerQuery = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
     SearchFilter effectiveFilter = filter != null ? filter : new SearchFilter();
+    if (lowerQuery.isEmpty() && !hasAnyFilter(effectiveFilter)) {
+      return List.of();
+    }
+
+    Long effectiveModifiedAfter = resolveEffectiveModifiedAfter(effectiveFilter);
+    Map<String, List<String>> tagsByPath =
+        (ownerId != null && tagService != null)
+            ? tagService.getAllTagNamesByRelativePath(ownerId)
+            : Map.of();
+    Set<String> sharedPaths = resolveActiveSharedPaths(ownerId, effectiveFilter);
 
     Path trashDir = Paths.get(rootPath, FileUtils.TRASH_DIR).normalize();
     try (var stream = Files.walk(folder)) {
       return stream
           .filter(p -> !p.equals(folder))
           .filter(p -> !p.startsWith(trashDir))
-          .map(p -> createSearchResult(p, lowerQuery, rootAbsolute))
-          .filter(r -> r.getScore() >= minScore)
-          .filter(r -> matchesFilter(r, effectiveFilter))
+          .map(p -> createSearchResult(p, lowerQuery, rootAbsolute, tagsByPath))
+          .filter(r -> lowerQuery.isEmpty() || r.getScore() >= minScore)
+          .filter(
+              r ->
+                  matchesFilter(
+                      r, effectiveFilter, effectiveModifiedAfter, sharedPaths))
           .sorted(searchComparator(effectiveFilter))
           .limit(maxResults)
           .collect(Collectors.toList());
     }
   }
 
+  public static boolean hasAnyFilter(SearchFilter filter) {
+    if (filter == null) {
+      return false;
+    }
+    return (filter.getType() != null && !filter.getType().isBlank())
+        || (filter.getMimeType() != null && !filter.getMimeType().isBlank())
+        || filter.getMinSize() != null
+        || filter.getMaxSize() != null
+        || filter.getModifiedAfter() != null
+        || filter.getModifiedBefore() != null
+        || filter.getModifiedWithinDays() != null
+        || (filter.getTags() != null && !filter.getTags().isEmpty())
+        || Boolean.TRUE.equals(filter.getSharedOnly());
+  }
+
+  private Long resolveEffectiveModifiedAfter(SearchFilter filter) {
+    Long modifiedAfter = filter.getModifiedAfter();
+    if (filter.getModifiedWithinDays() != null && filter.getModifiedWithinDays() > 0) {
+      long cutoff =
+          clock.instant().minus(Duration.ofDays(filter.getModifiedWithinDays())).toEpochMilli();
+      modifiedAfter = modifiedAfter == null ? cutoff : Math.max(modifiedAfter, cutoff);
+    }
+    return modifiedAfter;
+  }
+
+  private Set<String> resolveActiveSharedPaths(String ownerId, SearchFilter filter) {
+    if (ownerId == null
+        || !Boolean.TRUE.equals(filter.getSharedOnly())
+        || resourceShareRepository == null) {
+      return Set.of();
+    }
+    Set<String> paths = new HashSet<>();
+    for (ResourceShare share : resourceShareRepository.findByOwnerIdOrderByCreatedAtDesc(ownerId)) {
+      if (share.getRevokedAt() == null && share.getRelativePath() != null) {
+        paths.add(share.getRelativePath().replace('\\', '/'));
+      }
+    }
+    return paths;
+  }
+
+  private static boolean isSharedPath(String itemPath, Set<String> sharedPaths) {
+    if (itemPath == null || sharedPaths.isEmpty()) {
+      return false;
+    }
+    if (sharedPaths.contains(itemPath)) {
+      return true;
+    }
+    for (String shared : sharedPaths) {
+      if (itemPath.startsWith(shared + "/")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** Returns whether a search result satisfies every set metadata filter. */
-  private boolean matchesFilter(SearchResult result, SearchFilter filter) {
+  private boolean matchesFilter(
+      SearchResult result,
+      SearchFilter filter,
+      Long effectiveModifiedAfter,
+      Set<String> sharedPaths) {
     if (filter.getType() != null
         && !filter.getType().isBlank()
         && !filter.getType().equalsIgnoreCase(result.getType())) {
@@ -170,12 +284,23 @@ public class FolderService {
       return false;
     }
     Long modified = result.getLastModifiedAt();
-    if (filter.getModifiedAfter() != null
-        && (modified == null || modified <= filter.getModifiedAfter())) {
+    if (effectiveModifiedAfter != null
+        && (modified == null || modified <= effectiveModifiedAfter)) {
       return false;
     }
-    return filter.getModifiedBefore() == null
-        || (modified != null && modified < filter.getModifiedBefore());
+    if (filter.getModifiedBefore() != null
+        && (modified == null || modified >= filter.getModifiedBefore())) {
+      return false;
+    }
+    if (!TagService.matchesTags(
+        result.getTags(), filter.getTags(), filter.getTagMatchMode())) {
+      return false;
+    }
+    if (Boolean.TRUE.equals(filter.getSharedOnly())
+        && !isSharedPath(result.getPath(), sharedPaths)) {
+      return false;
+    }
+    return true;
   }
 
   /** Builds the result comparator for the requested sort field and direction. */
@@ -212,17 +337,23 @@ public class FolderService {
    * @return a {@link SearchResult} with the calculated similarity score
    * @throws FileNotFoundException if the file or folder metadata cannot be read
    */
-  private SearchResult createSearchResult(Path path, String query, Path rootAbsolute) {
+  private SearchResult createSearchResult(
+      Path path, String query, Path rootAbsolute, Map<String, List<String>> tagsByPath) {
     String name = path.getFileName().toString();
     // Locale.ROOT prevents using the system's local language for case conversion
     String lowerName = name.toLowerCase(Locale.ROOT);
 
-    // Jaro-Winkler Score
-    int score = (int) (jaroWinkler.apply(lowerName, query) * 100);
+    int score;
+    if (query == null || query.isEmpty()) {
+      score = 100;
+    } else {
+      // Jaro-Winkler Score
+      score = (int) (jaroWinkler.apply(lowerName, query) * 100);
 
-    // Boost für Substring
-    if (lowerName.contains(query)) {
-      score = Math.max(score, 95);
+      // Boost für Substring
+      if (lowerName.contains(query)) {
+        score = Math.max(score, 95);
+      }
     }
 
     try {
@@ -236,7 +367,8 @@ public class FolderService {
           isDir ? null : Files.size(path),
           isDir ? null : Files.probeContentType(path),
           Files.getLastModifiedTime(path).toMillis(),
-          score);
+          score,
+          tagsByPath.getOrDefault(relativePath, List.of()));
     } catch (IOException e) {
       throw new FileNotFoundException("Could not read file or folder: " + path);
     }
@@ -329,6 +461,31 @@ public class FolderService {
       String sort,
       boolean includeDirectorySizes,
       boolean includeDuplicates)
+      throws IOException {
+    return getFolderContentPage(
+        null,
+        rootPath,
+        relativePath,
+        page,
+        size,
+        sort,
+        includeDirectorySizes,
+        includeDuplicates,
+        null,
+        null);
+  }
+
+  public PageResponseDto<FolderContentItemDto> getFolderContentPage(
+      String ownerId,
+      String rootPath,
+      String relativePath,
+      int page,
+      int size,
+      String sort,
+      boolean includeDirectorySizes,
+      boolean includeDuplicates,
+      List<String> tags,
+      TagMatchMode tagMatchMode)
       throws IOException {
     if (page < 0) {
       throw new IllegalArgumentException("page must be greater than or equal to 0");
@@ -431,6 +588,22 @@ public class FolderService {
                     }
                   })
               .filter(Objects::nonNull)
+              .collect(Collectors.toList());
+    }
+
+    if (ownerId != null && tagService != null && !items.isEmpty()) {
+      List<String> paths =
+          items.stream().map(FolderContentItemDto::getPath).collect(Collectors.toList());
+      Map<String, List<String>> tagsByPath = tagService.getTagNamesByRelativePath(ownerId, paths);
+      for (FolderContentItemDto item : items) {
+        item.setTags(tagsByPath.getOrDefault(item.getPath(), List.of()));
+      }
+    }
+
+    if (tags != null && !tags.isEmpty()) {
+      items =
+          items.stream()
+              .filter(item -> TagService.matchesTags(item.getTags(), tags, tagMatchMode))
               .collect(Collectors.toList());
     }
 

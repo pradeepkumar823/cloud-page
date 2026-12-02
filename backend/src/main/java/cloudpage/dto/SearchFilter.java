@@ -1,5 +1,7 @@
 package cloudpage.dto;
 
+import cloudpage.model.TagMatchMode;
+import java.util.List;
 import lombok.Getter;
 import lombok.Setter;
 
@@ -32,6 +34,18 @@ public class SearchFilter {
 
   /** Keep results last modified strictly before this epoch-millis timestamp. */
   private Long modifiedBefore;
+
+  /** Relative lookback window in days (converted to {@code modifiedAfter} during evaluation). */
+  private Integer modifiedWithinDays;
+
+  /** Restrict results to resources matching these tag names. */
+  private List<String> tags;
+
+  /** Whether all specified tags ({@code ALL}, default) or any tag ({@code ANY}) must match. */
+  private TagMatchMode tagMatchMode;
+
+  /** Restrict results to actively shared resources owned by the authenticated user. */
+  private Boolean sharedOnly;
 
   /**
    * One of {@code "relevance"} (default), {@code "name"}, {@code "size"}, {@code "lastModified"}.

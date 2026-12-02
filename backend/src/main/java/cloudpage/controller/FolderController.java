@@ -5,13 +5,16 @@ import cloudpage.dto.FolderDto;
 import cloudpage.dto.PageResponseDto;
 import cloudpage.dto.SearchFilter;
 import cloudpage.dto.SearchResult;
+import cloudpage.model.TagMatchMode;
 import cloudpage.service.FolderService;
+import cloudpage.service.TagService;
 import cloudpage.service.UserService;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -26,6 +29,12 @@ public class FolderController {
 
   private final FolderService folderService;
   private final UserService userService;
+  private TagService tagService;
+
+  @Autowired(required = false)
+  void setTagService(TagService tagService) {
+    this.tagService = tagService;
+  }
 
   @GetMapping
   public FolderDto getUserRootFolder(
@@ -42,7 +51,9 @@ public class FolderController {
       @RequestParam int size,
       @RequestParam(required = false) String sort,
       @RequestParam(required = false, defaultValue = "true") boolean includeDirectorySizes,
-      @RequestParam(required = false, defaultValue = "false") boolean includeDuplicates)
+      @RequestParam(required = false, defaultValue = "false") boolean includeDuplicates,
+      @RequestParam(required = false) List<String> tags,
+      @RequestParam(required = false, defaultValue = "ALL") TagMatchMode tagMatchMode)
       throws IOException {
     if (page < 0) {
       throw new IllegalArgumentException("page must be greater than or equal to 0");
@@ -52,6 +63,19 @@ public class FolderController {
     }
 
     var user = userService.getCurrentUser();
+    if (tags != null && !tags.isEmpty()) {
+      return folderService.getFolderContentPage(
+          user.getId(),
+          user.getRootFolderPath(),
+          path,
+          page,
+          size,
+          sort,
+          includeDirectorySizes,
+          includeDuplicates,
+          tags,
+          tagMatchMode);
+    }
     if (includeDuplicates) {
       return folderService.getFolderContentPage(
           user.getRootFolderPath(), path, page, size, sort, includeDirectorySizes, true);
@@ -118,6 +142,9 @@ public class FolderController {
       throws IOException {
     var user = userService.getCurrentUser();
     folderService.deleteFolder(user.getRootFolderPath(), folderPath);
+    if (tagService != null) {
+      tagService.deletePathTags(user.getId(), folderPath, true);
+    }
     return folderService.getFolderTree(user.getRootFolderPath(), includeChildCounts);
   }
 
@@ -129,18 +156,22 @@ public class FolderController {
       throws IOException {
     var user = userService.getCurrentUser();
     folderService.moveFolder(user.getRootFolderPath(), folderPath, newPath);
+    if (tagService != null) {
+      tagService.relocatePathTags(user.getId(), folderPath, newPath, true);
+    }
     return folderService.getFolderTree(user.getRootFolderPath(), includeChildCounts);
   }
 
   @GetMapping("/search")
   public ResponseEntity<List<SearchResult>> searchInFolder(
-      @RequestParam String folderPath,
-      @RequestParam String query,
+      @RequestParam(required = false, defaultValue = "") String folderPath,
+      @RequestParam(required = false, defaultValue = "") String query,
       @RequestParam(defaultValue = "20") int maxResults,
       @RequestParam(defaultValue = "60") int minScore,
       SearchFilter filter)
       throws IOException {
-    if (query == null || query.isBlank()) {
+    boolean hasQuery = query != null && !query.isBlank();
+    if (!hasQuery && !FolderService.hasAnyFilter(filter)) {
       return ResponseEntity.badRequest().build();
     }
     if (maxResults < 0) {
@@ -150,6 +181,12 @@ public class FolderController {
     var user = userService.getCurrentUser();
     return ResponseEntity.ok(
         folderService.searchInFolder(
-            user.getRootFolderPath(), folderPath, query, maxResults, validatedMinScore, filter));
+            user.getId(),
+            user.getRootFolderPath(),
+            folderPath,
+            query,
+            maxResults,
+            validatedMinScore,
+            filter));
   }
 }

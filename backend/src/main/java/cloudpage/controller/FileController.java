@@ -6,6 +6,7 @@ import cloudpage.dto.UploadResultDto;
 import cloudpage.exceptions.FileNotFoundException;
 import cloudpage.service.FileService;
 import cloudpage.service.FolderService;
+import cloudpage.service.TagService;
 import cloudpage.service.TrashService;
 import cloudpage.service.UserService;
 import cloudpage.util.FileUtils;
@@ -16,6 +17,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.support.ResourceRegion;
 import org.springframework.http.ContentDisposition;
@@ -34,8 +36,14 @@ public class FileController {
 
   private final FileService fileService;
   private final UserService userService;
-  private final TrashService trashService;
   private final FolderService folderService;
+  private final TrashService trashService;
+  private TagService tagService;
+
+  @Autowired(required = false)
+  void setTagService(TagService tagService) {
+    this.tagService = tagService;
+  }
 
   @PostMapping("/upload")
   public UploadResultDto uploadFile(
@@ -75,6 +83,9 @@ public class FileController {
       throws IOException {
     var user = userService.getCurrentUser();
     fileService.moveFile(user.getRootFolderPath(), filePath, newPath);
+    if (tagService != null) {
+      tagService.relocatePathTags(user.getId(), filePath, newPath, false);
+    }
   }
 
   @GetMapping("/download")

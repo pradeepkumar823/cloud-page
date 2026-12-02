@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -39,6 +40,12 @@ public class TrashService {
 
   private final TrashEntryRepository trashEntryRepository;
   private final UserRepository userRepository;
+  private TagService tagService;
+
+  @Autowired(required = false)
+  void setTagService(TagService tagService) {
+    this.tagService = tagService;
+  }
 
   @Value("${cloudpage.trash.retention-days:30}")
   private int retentionDays;
@@ -81,6 +88,9 @@ public class TrashService {
       // Compensate: move the file back so a failed DB write does not leave an orphan in the trash.
       Files.move(target, source, StandardCopyOption.REPLACE_EXISTING);
       throw e;
+    }
+    if (tagService != null) {
+      tagService.deletePathTags(userId, relativeFilePath, false);
     }
   }
 
